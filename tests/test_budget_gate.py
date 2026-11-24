@@ -101,3 +101,53 @@ def test_cached_only_with_empty_cache_says_so(monkeypatch):
     monkeypatch.setattr(server, "search_with_diagnostics", _no_search)
     r = server.research("anything at all here", cached_only=True)
     assert r["layer"] == "error" and "no cached pages" in r["error"].lower()
+
+
+# --- summary path uses the dossier, with fallback ----------------------------
+
+def _seed_with_text(server_mod):
+    from library.cache import Cache
+    server_mod._cache = Cache(ttl_sec=600)
+    t = time.time()
+    chunks = [Chunk(0, "Toy Story opened to $29.1 million.", (0, 10), {})]
+    server_mod._cache.put(CachedEntry(entry_id="w_t", source="web", label="https://e.com/ts",
+                                      chunks=chunks, embeddings=[[1.0, 0.0]], fetch_time=t,
+                                      text="Toy Story opened to $29.1 million. More text."))
+
+
+def test_summary_uses_dossier_when_available(monkeypatch):
+    _seed_with_text(server)
+    monkeypatch.setattr(server, "embed_one", lambda q: [1.0, 0.0])
+    seen = {}
+    def fake_build(question, pages, **kw):
+        seen["pages"] = pages
+        return {"layer": "summary", "query": question, "summary": "- ok", "facts": [], "quotes": [],
+                "sources": [], "confidence": "high", "notes": "", "can_escalate": True,
+                "verification": {"facts_in": 1, "facts_kept": 1, "quotes_in": 0,
+                                 "quotes_kept": 0, "dropped": []}}
+    monkeypatch.setattr(server._dossier, "build", fake_build)
+    monkeypatch.setattr(server, "summarize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("fallback used")))
+    r = server.research("opening weekend", cached_only=True)
+    assert r["summary"] == "- ok"
+    p = seen["pages"][0]
+    assert p["url"] == "https://e.com/ts" and "29.1" in p["text"] and p["hits"]
+
+
+def test_falls_back_to_chunk_summary_when_dossier_unavailable(monkeypatch):
+    from library.summarizer import SummaryResult
+    _seed_with_text(server)
+    monkeypatch.setattr(server, "embed_one", lambda q: [1.0, 0.0])
+    monkeypatch.setattr(server._dossier, "build", lambda *a, **k: None)
+    monkeypatch.setattr(server, "summarize",
+                        lambda q, c: SummaryResult("chunk summary", [], "medium", ""))
+    assert server.research("opening weekend", cached_only=True)["summary"] == "chunk summary"
+
+
+def test_dossier_can_be_disabled(monkeypatch):
+    from library.summarizer import SummaryResult
+    _seed_with_text(server)
+    monkeypatch.setattr(server, "embed_one", lambda q: [1.0, 0.0])
+    monkeypatch.setattr(server, "DOSSIER_ENABLED", False)
+    monkeypatch.setattr(server._dossier, "build", lambda *a, **k: (_ for _ in ()).throw(AssertionError("used")))
+    monkeypatch.setattr(server, "summarize", lambda q, c: SummaryResult("old path", [], "medium", ""))
+    assert server.research("opening weekend", cached_only=True)["summary"] == "old path"

@@ -63,6 +63,7 @@ from .exporters import EXPORT_FORMATS, ExportError, export_to_disk
 from .embedder import EmbedderError, cosine_similarity, embed_batch, embed_one
 from .fetcher import FetchError, fetch_and_extract
 from .opencode_state import get_active_session_state
+from . import dossier as _dossier
 from .budget import Budget
 from .searcher import search_with_diagnostics, rank_results
 from .summarizer import summarize
@@ -98,6 +99,24 @@ def _embed_chunks(contents: list[str]) -> list[list[float]]:
 
 def _error(msg: str) -> dict:
     return {"layer": "error", "error": msg, "can_escalate": False}
+
+
+DOSSIER_ENABLED = (os.environ.get("LIBRARY_DOSSIER") or "1") != "0"
+
+
+def _dossier_pages(all_chunks, source_map, top_idx_all, entry_by_url) -> list[dict]:
+    """Full pages (stable fetch order) with their best-ranked chunk texts, for the dossier."""
+    hits: dict[str, list[str]] = {}
+    for _, i in top_idx_all[:60]:                       # best-first
+        hits.setdefault(source_map[i]["url_or_path"], []).append(all_chunks[i].content)
+    pages = []
+    for url, entry in sorted(entry_by_url.items(), key=lambda kv: kv[1].fetch_time):
+        if not getattr(entry, "text", ""):
+            return []                                   # a legacy entry without text: use chunks
+        pages.append({"url": url, "title": source_map[next(
+            k for k, m in enumerate(source_map) if m["url_or_path"] == url)]["title"],
+            "text": entry.text, "hits": hits.get(url, [])})
+    return pages
 
 
 def _budget_error(blocked: dict) -> dict:
@@ -230,11 +249,13 @@ def research(
     all_chunks: list = []
     all_embeddings: list = []
     source_map: list[dict] = []
+    entry_by_url: dict[str, Any] = {}
 
     if cached_only:
         # Rank the question over pages already fetched (and not yet idle-expired).
         # No search, no credit, no rate slot; every page used gets its timer reset.
         for entry in _cache.web_entries():
+            entry_by_url[entry.label] = entry
             all_chunks.extend(entry.chunks)
             all_embeddings.extend(entry.embeddings)
             source_map.extend([{"url_or_path": entry.label, "title": entry.label}]
@@ -293,10 +314,12 @@ def research(
                     chunks=chunks,
                     embeddings=embeddings,
                     fetch_time=fetch_time,
+                    text=text,
                 )
                 _cache.put(entry)
                 _log("web_cached", url=url, entry_id=entry_id, n_chunks=len(chunks))
 
+            entry_by_url[url] = entry
             all_chunks.extend(entry.chunks)
             all_embeddings.extend(entry.embeddings)
             source_map.extend([{"url_or_path": url, "title": r.get("title", url)}] * len(entry.chunks))
@@ -334,9 +357,18 @@ def research(
         }
         for _, i in top
     ]
-    result = summarize(question, top_chunks_for_summary)
-    _log("research_done", confidence=result.confidence, elapsed_sec=round(time.time() - t0, 2))
-    out = result.to_dict(question)
+    out = None
+    if DOSSIER_ENABLED:
+        pages = _dossier_pages(all_chunks, source_map, top_idx_all=scored,
+                               entry_by_url=entry_by_url)
+        out = _dossier.build(question, pages) if pages else None
+        _log("dossier", used=out is not None, elapsed_sec=round(time.time() - t0, 2),
+             **({"kept": out["verification"]["facts_kept"] + out["verification"]["quotes_kept"],
+                 "dropped": len(out["verification"]["dropped"])} if out else {}))
+    if out is None:                          # model offline/garbage/no page text: chunk summary
+        result = summarize(question, top_chunks_for_summary)
+        out = result.to_dict(question)
+    _log("research_done", confidence=out["confidence"], elapsed_sec=round(time.time() - t0, 2))
     if not cached_only:
         pages = len({m["url_or_path"] for m in source_map})
         out["follow_up"] = (

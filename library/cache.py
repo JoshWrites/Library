@@ -30,6 +30,7 @@ class CachedEntry:
     embeddings: list     # list[list[float]], parallel to chunks
     fetch_time: float
     last_accessed: float = field(default_factory=time.time)
+    text: str = ""          # full extracted page text (web entries); lets the dossier summarizer read whole pages
 
 
 def make_file_id(path: str, mtime: float) -> str:
