@@ -31,20 +31,24 @@ _CHARS_PER_TOKEN = 4
 WINDOW_RADIUS = 700          # chars of context kept around each hit when trimming
 
 _SYSTEM = """\
-You extract evidence for a question from numbered sources (S1, S2, ...). Use ONLY the
-sources; add no outside knowledge. Output ONLY valid JSON, no fences, no prose:
+You pull evidence out of numbered sources (S1, S2, ...) for another model that is waiting on
+your answer. It tells you what it is looking for. Use ONLY what the sources say; add nothing
+from memory. Output ONLY valid JSON, no fences, no prose:
 
-{"facts": [{"text": "<one self-contained sentence>", "source": "S1", "when": "<year or period the statement is about, only if the source says; else empty>"}],
- "quotes": [{"text": "<exact excerpt, at most 25 words>", "source": "S1"}],
- "gaps": "<what the sources do NOT cover that the question asks for, or empty>"}
+{"findings": [{"text": "<what the source says>", "source": "S1", "verbatim": false}],
+ "note": ""}
 
-Rules:
-- At most 15 facts and 6 quotes. Prefer concrete figures, dates, names, scores, awards.
-- Each fact states ONE claim taken from ONE source. Copy numbers exactly as written there.
-- Quotes must be copied character-for-character from the source.
-- If the question has several parts or compares things (then vs now, A vs B), cover EACH part
-  with its own facts; name any uncovered part in gaps. Never state the same fact twice.
-- Skip anything irrelevant to the question. If the sources do not answer it, say so in gaps.
+How to answer:
+- Decide what from these sources would meet that need, and return exactly that, in whatever
+  shape and amount the sources support. There is no template: return as many findings as
+  the sources hold for it, and none when they hold nothing.
+- A finding is one claim from one source, written as a self-contained sentence, with numbers
+  and names copied exactly. Never merge sources, infer, or fill a gap with a guess.
+- Set "verbatim": true only for a short passage copied character-for-character, when the
+  exact wording matters; then "text" is that passage.
+- Skip the irrelevant and never repeat a finding.
+- "note": a few words, only if something the other model asked for is clearly not in the
+  sources; otherwise leave it empty.
 """
 
 
@@ -83,7 +87,7 @@ def select_windows(text: str, hits: list[str], cap_chars: int) -> str:
     return "\n[...]\n".join(text[a:b] for a, b in merged)
 
 
-def _prompt(question: str, pages: list[dict], budget_tokens: int) -> str:
+def _prompt(question: str, pages: list[dict], budget_tokens: int, looking_for: str = "") -> str:
     total = sum(len(p["text"]) for p in pages)
     cap_total = max(1000, budget_tokens * _CHARS_PER_TOKEN - 1500)
     parts = []
@@ -94,7 +98,8 @@ def _prompt(question: str, pages: list[dict], budget_tokens: int) -> str:
             cap = max(3000, int(cap_total * len(p["text"]) / total))
             body = select_windows(p["text"], p.get("hits", []), cap)
         parts.append(f"=== S{i}: {p.get('title') or p['url']} ({p['url']}) ===\n{body}\n")
-    return "\n".join(parts) + f"\nQuestion: {question}\n\nReturn JSON only."
+    need = (f"\nThe other model is looking for: {looking_for.strip()}\n" if looking_for.strip() else "")
+    return "\n".join(parts) + f"\nQuestion: {question}\n{need}\nReturn JSON only."
 
 
 def _parse(raw: str) -> dict | None:
@@ -120,36 +125,30 @@ def _is_dup(text: str, url: str, facts: list[dict]) -> bool:
     return False
 
 
-def _when(raw: Any, text: str) -> str:
-    """Keep the period tag only if the fact's own text states it (models guess otherwise)."""
-    w = str(raw or "").strip()[:30]
-    return w if w and w.lower() in text.lower() else ""
-
-
 def lean(out: dict) -> dict:
     """Compact machine-oriented form of a dossier result. Only the calling model reads
-    it, so: no prose summary, no dropped-statement text, rows as arrays, sources once."""
+    it, so: no prose, no dropped-statement text, rows as arrays, sources listed once.
+    findings rows are [source, text] or [source, text, "q"] for a verbatim passage."""
     num = {s["url_or_path"]: f"S{i}" for i, s in enumerate(out["sources"], 1)}
     used = {x["source_url"] for x in out["facts"] + out["quotes"]}
     v = out["verification"]
     res = {
-        "layer": "facts", "confidence": out["confidence"],
+        "layer": "findings", "confidence": out["confidence"],
         "src": {num[u]: u for u in num if u in used},
-        "facts": [[num[f["source_url"]], f["text"]] + ([f["when"]] if f.get("when") else [])
-                  for f in out["facts"]],
-        "quotes": [[num[q["source_url"]], q["text"]] for q in out["quotes"]],
-        "gaps": out.get("gaps", ""),
+        "findings": [[num[f["source_url"]], f["text"]] for f in out["facts"]]
+                    + [[num[q["source_url"]], q["text"], "q"] for q in out["quotes"]],
+        "note": out.get("gaps", ""),
         "removed": len(v["dropped"]), "check": v["model_check"],
         "can_escalate": True,
     }
-    if not res["gaps"]:
-        del res["gaps"]
+    if not res["note"]:
+        del res["note"]
     return res
 
 
 def build(question: str, pages: list[dict], chat: Callable | None = None,
           budget_tokens: int | None = None, checker: Callable | None = None,
-          threshold: float = 0.97) -> dict | None:
+          threshold: float = 0.97, looking_for: str = "") -> dict | None:
     """pages: [{url, title, text, hits}] in a stable order. See module docstring.
 
     checker(facts) -> [p_supported, ...] | None is the model-based layer 2 run after
@@ -158,7 +157,7 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
     """
     chat = chat or _chat
     msgs = [{"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": _prompt(question, pages, budget_tokens or DOSSIER_TOKENS)}]
+            {"role": "user", "content": _prompt(question, pages, budget_tokens or DOSSIER_TOKENS, looking_for)}]
     try:
         parsed = _parse(chat(msgs, MAX_OUT_TOKENS, DOSSIER_TIMEOUT_SEC))
     except Exception:
@@ -169,8 +168,9 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
     by_id = {f"S{i}": p for i, p in enumerate(pages, 1)}
     dropped: list[dict[str, Any]] = []
     facts, quotes = [], []
-    raw_facts = [f for f in (parsed.get("facts") or []) if isinstance(f, dict)]
-    raw_quotes = [q for q in (parsed.get("quotes") or []) if isinstance(q, dict)]
+    findings = [f for f in (parsed.get("findings") or []) if isinstance(f, dict)]
+    raw_facts = [f for f in findings if f.get("verbatim") is not True]
+    raw_quotes = [f for f in findings if f.get("verbatim") is True]
 
     for f in raw_facts:
         text, sid = str(f.get("text", "")).strip(), f.get("source")
@@ -183,8 +183,7 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
         if ok:
             if _is_dup(text, page["url"], facts):
                 continue
-            facts.append({"text": text, "source": sid, "source_url": page["url"],
-                          "when": _when(f.get("when"), text)})
+            facts.append({"text": text, "source": sid, "source_url": page["url"]})
         else:
             dropped.append({"text": text, "why": why})
 
@@ -233,7 +232,7 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
 
     sid_num = {p["url"]: i for i, p in enumerate(pages, 1)}
     summary = "\n".join(f"- {f['text']} [S{sid_num[f['source_url']]}]" for f in facts)
-    notes = str(parsed.get("gaps") or "").strip()
+    notes = str(parsed.get("note") or "").strip()
     if dropped:
         note = f"{len(dropped)} unverifiable statement(s) were removed."
         notes = f"{notes} {note}".strip()
@@ -244,7 +243,7 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
     return {
         "layer": "summary", "query": question, "summary": summary,
         "facts": facts, "quotes": quotes, "sources": sources,
-        "confidence": confidence, "notes": notes, "gaps": str(parsed.get("gaps") or "").strip(),
+        "confidence": confidence, "notes": notes, "gaps": str(parsed.get("note") or "").strip(),
         "verification": {"facts_in": len(raw_facts), "facts_kept": len(facts),
                          "quotes_in": len(raw_quotes), "quotes_kept": len(quotes),
                          "model_check": model_check, "dropped": dropped},

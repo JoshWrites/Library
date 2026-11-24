@@ -128,7 +128,7 @@ def test_summary_uses_dossier_when_available(monkeypatch):
     monkeypatch.setattr(server._dossier, "build", fake_build)
     monkeypatch.setattr(server, "summarize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("fallback used")))
     r = server.research("opening weekend", cached_only=True)
-    assert r["layer"] == "facts" and r["check"] == "ok"
+    assert r["layer"] == "findings" and r["check"] == "ok"
     p = seen["pages"][0]
     assert p["url"] == "https://e.com/ts" and "29.1" in p["text"] and p["hits"]
 

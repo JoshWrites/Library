@@ -20,18 +20,17 @@ def _fake(payload):
     return chat
 
 
-GOOD = {"facts": [
+GOOD = {"findings": [
     {"text": "Toy Story opened to $29.1 million over its three-day weekend.", "source": "S1"},
     {"text": "It holds a 100% score on Rotten Tomatoes from 163 reviews.", "source": "S1"},
     {"text": "It won eight Annie Awards.", "source": "S2"},
     {"text": "It opened to $39.1 million.", "source": "S1"},                      # wrong number
     {"text": "Gene Siskel gave it two thumbs up.", "source": "S2"},               # unknown name
     {"text": "Something about S9.", "source": "S9"},                              # unknown source id
-], "quotes": [
-    {"text": "takes apart the universe of cinematic visuals", "source": "S1"},
-    {"text": "the greatest animated film ever made", "source": "S1"},             # invented
-    {"text": "the year's most inventive comedy", "source": "S1"},                 # real, but wrong page
-], "gaps": "Modern critical consensus not covered."}
+    {"text": "takes apart the universe of cinematic visuals", "source": "S1", "verbatim": True},
+    {"text": "the greatest animated film ever made", "source": "S1", "verbatim": True},      # invented
+    {"text": "the year's most inventive comedy", "source": "S1", "verbatim": True},          # real, wrong page
+], "note": "Modern critical consensus not covered."}
 
 
 def test_verified_content_kept_and_bad_content_dropped():
@@ -65,7 +64,7 @@ def test_model_failure_or_garbage_returns_none_for_fallback():
 
 
 def test_confidence_reflects_how_much_survived():
-    out = dossier.build("q", PAGES, chat=_fake({"facts": [{"text": "It opened to $1 million.", "source": "S1"}], "quotes": []}))
+    out = dossier.build("q", PAGES, chat=_fake({"findings": [{"text": "It opened to $1 million.", "source": "S1"}]}))
     assert out["confidence"] == "low" and out["verification"]["facts_kept"] == 0
 
 
@@ -82,14 +81,14 @@ def test_oversized_pages_are_trimmed_around_the_best_chunks():
     needle = "The film grossed $373,554,033 worldwide."
     text = filler[:60000] + needle + filler[:60000]
     pages = [{"url": "https://big.com", "title": "Big", "text": text, "hits": [needle]}]
-    chat = _fake({"facts": [], "quotes": []})
+    chat = _fake({"findings": []})
     dossier.build("gross?", pages, chat=chat, budget_tokens=4000)    # ~16K chars
     sent = chat.seen[-1]["content"]
     assert needle in sent and len(sent) < 24000
 
 
 def test_small_pages_are_sent_whole():
-    chat = _fake({"facts": [], "quotes": []})
+    chat = _fake({"findings": []})
     dossier.build("q", PAGES, chat=chat)
     sent = chat.seen[-1]["content"]
     assert PAGE1 in sent and PAGE2 in sent
@@ -98,17 +97,22 @@ def test_small_pages_are_sent_whole():
 def test_lean_form_is_compact_and_machine_oriented():
     import json as _json
     out = dossier.build("q", [{"url": "https://a.com", "title": "A", "text": "In 1995 it made $29.1 million. In 1995 it made $29.1 million!", "hits": []}],
-                        chat=lambda m, n, t: _json.dumps({"facts": [
-                            {"text": "In 1995 it made $29.1 million.", "source": "S1", "when": "1995"},
-                            {"text": "In 1995 it made $29.1 million!", "source": "S1"}],
-                            "quotes": [], "gaps": "no reviews"}))
+                        chat=lambda m, n, t: _json.dumps({"findings": [
+                            {"text": "In 1995 it made $29.1 million.", "source": "S1"},
+                            {"text": "In 1995 it made $29.1 million!", "source": "S1"},
+                            {"text": "In 1995 it made", "source": "S1", "verbatim": True}],
+                            "note": "no reviews"}))
     lean = dossier.lean(out)
-    assert lean["layer"] == "facts" and lean["facts"] == [["S1", "In 1995 it made $29.1 million.", "1995"]]
-    assert lean["src"] == {"S1": "https://a.com"} and lean["gaps"] == "no reviews"
+    assert lean["layer"] == "findings"
+    assert lean["findings"] == [["S1", "In 1995 it made $29.1 million."], ["S1", "In 1995 it made", "q"]]
+    assert lean["src"] == {"S1": "https://a.com"} and lean["note"] == "no reviews"
     assert "summary" not in lean and "verification" not in lean and lean["removed"] == 0
 
 
-def test_when_tag_kept_only_if_stated_in_the_fact_text():
-    assert dossier._when("1995", "In 1995 it opened big.") == "1995"
-    assert dossier._when("1995", "It holds a 100% rating.") == ""
-    assert dossier._when("today", "It holds a 100% rating.") == ""
+def test_looking_for_reaches_the_summarizer_and_empty_findings_are_valid():
+    seen = {}
+    def chat(m, n, t):
+        seen["user"] = m[1]["content"]; return json.dumps({"findings": []})
+    out = dossier.build("q", PAGES, chat=chat, looking_for="release-era box office only")
+    assert "looking for: release-era box office only" in seen["user"]
+    assert out["facts"] == [] and "summary" not in dossier.lean(out)

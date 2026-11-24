@@ -100,8 +100,8 @@ def test_checker_returns_none_for_unknown_source_page():
 
 PAGE = "Toy Story opened to $29.1 million over its weekend. It won eight Annie Awards."
 PAGES = [{"url": "https://a.com", "title": "A", "text": PAGE, "hits": []}]
-OUT = {"facts": [{"text": "Toy Story opened to $29.1 million over its weekend.", "source": "S1"},
-                 {"text": "It won eight Annie Awards.", "source": "S1"}], "quotes": [], "gaps": ""}
+OUT = {"findings": [{"text": "Toy Story opened to $29.1 million over its weekend.", "source": "S1"},
+                    {"text": "It won eight Annie Awards.", "source": "S1"}], "note": ""}
 
 
 def _chat(m, n, t): return json.dumps(OUT)

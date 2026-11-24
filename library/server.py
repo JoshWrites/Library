@@ -197,8 +197,14 @@ def research(
     return_chunks: bool = False,
     force_refresh: bool = False,
     cached_only: bool = False,
+    looking_for: str = "",
 ) -> dict:
     """Answer a research question from the web, with cited sources.
+
+    looking_for: optional, in your own words, what you need from the sources for THIS
+    question (e.g. "release-era box office and review scores, and current critic
+    standing"). The reader tailors what it returns to it. Say what you need, not a
+    format; it returns only what the sources actually contain.
 
     Use this for a question, or a few related questions (up to ~3), that need
     information from several web sources: facts, comparisons, history,
@@ -237,7 +243,7 @@ def research(
             reworded question.
 
     Returns:
-        Facts layer (web research): {"layer": "facts", "confidence": ..., "src": {"S1": url}, "facts": [[src, text, when?]], "quotes": [[src, text]], "gaps": ..., "removed": N, "check": ..., "can_escalate": true}. Facts are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
+        Findings layer (web research): {"layer": "findings", "confidence": ..., "src": {"S1": url}, "findings": [[src, text] or [src, text, "q"] for a verbatim passage], "note"?: ..., "removed": N, "check": ..., "can_escalate": true}. Findings are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
                         "sources": [...], "confidence": ..., "notes": ..., "can_escalate": true}
         Chunk layer:   {"layer": "chunks", "query": ..., "results": [...], "can_escalate": false}
         Error layer:   {"layer": "error", "error": ..., "can_escalate": false}
@@ -364,7 +370,8 @@ def research(
                                entry_by_url=entry_by_url)
         checker = (_nli.make_checker(entry_by_url, embed_one, cosine_similarity)
                    if _nli.ENABLED else None)
-        out = (_dossier.build(question, pages, checker=checker, threshold=_nli.THRESHOLD)
+        out = (_dossier.build(question, pages, checker=checker, threshold=_nli.THRESHOLD,
+                              looking_for=looking_for)
                if pages else None)
         if out is not None:
             v = out["verification"]
@@ -374,7 +381,7 @@ def research(
                  dropped=[{"why": d["why"], "text": d["text"][:80]} for d in v["dropped"]])
             out = _dossier.lean(out)
         _log("dossier", used=out is not None, elapsed_sec=round(time.time() - t0, 2),
-             **({"kept": len(out["facts"]) + len(out["quotes"]), "dropped": out["removed"]}
+             **({"kept": len(out["findings"]), "dropped": out["removed"]}
                 if out else {}))
     if out is None:                          # model offline/garbage/no page text: chunk summary
         result = summarize(question, top_chunks_for_summary)
@@ -425,7 +432,7 @@ def read_file(
         return_chunks: If True, return ranked chunks instead of summary.
 
     Returns:
-        Facts layer (web research): {"layer": "facts", "confidence": ..., "src": {"S1": url}, "facts": [[src, text, when?]], "quotes": [[src, text]], "gaps": ..., "removed": N, "check": ..., "can_escalate": true}. Facts are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
+        Findings layer (web research): {"layer": "findings", "confidence": ..., "src": {"S1": url}, "findings": [[src, text] or [src, text, "q"] for a verbatim passage], "note"?: ..., "removed": N, "check": ..., "can_escalate": true}. Findings are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
                         "sources": [...], "confidence": ..., "notes": ..., "can_escalate": true}
         Chunk layer:   {"layer": "chunks", "query": ..., "results": [...], "can_escalate": false}
         Error layer:   {"layer": "error", "error": ..., "can_escalate": false}
