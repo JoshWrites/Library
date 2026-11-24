@@ -129,6 +129,11 @@ def _pace(backend: str) -> None:
     _LAST_CALL[backend] = time.monotonic()
 
 
+class _Batch(list):
+    """Results from one real outbound request, plus the credits it was billed."""
+    credits: int = 0
+
+
 class _BackendFailure(Exception):
     """Backend could not search; str() is the reason shown to callers."""
 
@@ -139,11 +144,17 @@ def _tavily(q: str) -> list[dict[str, Any]]:
     status, body = _http_get(
         "https://api.tavily.com/search",
         {"Content-Type": "application/json", "Authorization": f"Bearer {TAVILY_API_KEY}"},
-        json.dumps({"query": q, "max_results": 10, "search_depth": "basic"}).encode())
+        json.dumps({"query": q, "max_results": 10, "search_depth": "basic",
+                    "include_usage": True}).encode())
     if status != 200:
-        raise _BackendFailure(f"HTTP {status}")
-    return [{"url": i.get("url", ""), "title": i.get("title", ""),
-             "content": i.get("content", "")} for i in json.loads(body).get("results", [])]
+        raise _BackendFailure(f"HTTP {status}")      # failed requests are not billed
+    data = json.loads(body)
+    batch = _Batch({"url": i.get("url", ""), "title": i.get("title", ""),
+                    "content": i.get("content", "")} for i in data.get("results", []))
+    # Billed credits as reported by Tavily; a 200 is a billed search, so default 1.
+    reported = (data.get("usage") or {}).get("credits")
+    batch.credits = int(reported) if isinstance(reported, (int, float)) else 1
+    return batch
 
 
 def _brave(q: str) -> list[dict[str, Any]]:
@@ -197,7 +208,6 @@ def _searxng(q: str) -> list[dict[str, Any]]:
     return results
 
 
-PAID_BACKENDS = frozenset(("tavily", "brave"))   # 1 credit per successful search
 _BACKEND_FUNCS = {"tavily": _tavily, "brave": _brave, "ddg": _ddg, "searxng": _searxng}
 
 
@@ -205,7 +215,7 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
     """Search via the configured backends; return (results, diagnostics).
 
     diagnostics:
-      credits              -- paid-API requests actually sent this call
+      credits              -- Tavily credits billed by requests actually sent this call
       backend              -- which backend produced the results ("" if none)
       unresponsive_engines -- [[backend, reason], ...] for backends that failed
       errors               -- transport/parse exceptions (e.g. connection refused)
@@ -237,8 +247,7 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
                 except Exception as e:
                     errors.append(f"{backend}: {type(e).__name__}: {e}")
                     break
-                if backend in PAID_BACKENDS:
-                    credits += 1
+                credits += getattr(batch, "credits", 0)   # real Tavily request only
                 _QUERY_CACHE[(backend, q)] = (time.monotonic(), batch)
             pool.extend(dict(r, _query_position=i) for i, r in enumerate(batch[:10]))
         if pool:

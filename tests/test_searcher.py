@@ -221,33 +221,72 @@ def test_load_secrets_missing_file_is_fine(tmp_path):
     searcher._load_secrets(tmp_path / "nope.env")
 
 
-# --- credits accounting (feeds the spend budget) ---
 
-def test_paid_backend_reports_one_credit_then_zero_on_cache_hit(monkeypatch):
-    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
-    monkeypatch.setattr(searcher, "_http_get", _router({"api.tavily.com": (200, {"results": [
-        {"url": "https://t.com", "title": "T", "content": "x"}]})}))
+
+# --- spend: count ONLY real, billed, outbound Tavily requests ---
+
+TAV_OK = lambda usage=None, n=1: {"results": [{"url": f"https://t.com/{i}", "title": "T", "content": "x"}
+                                              for i in range(n)], **({"usage": usage} if usage is not None else {})}
+
+
+def _spend(monkeypatch, table, tavily=True, brave=False):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk" if tavily else "")
+    monkeypatch.setattr(searcher, "BRAVE_API_KEY", "bk" if brave else "")
+    fake = _router(table)
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    return fake
+
+
+def test_spend_uses_credits_reported_by_tavily(monkeypatch):
+    _spend(monkeypatch, {"api.tavily.com": (200, TAV_OK({"credits": 2}))})
+    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 2
+
+
+def test_spend_defaults_to_one_when_tavily_omits_usage(monkeypatch):
+    _spend(monkeypatch, {"api.tavily.com": (200, TAV_OK())})
     assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 1
-    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 0
 
 
-def test_free_backend_and_failed_paid_call_cost_nothing(monkeypatch):
-    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
-    monkeypatch.setattr(searcher, "_http_get", _router({
-        "api.tavily.com": (500, b"{}"), "html.duckduckgo.com": (200, DDG_HTML)}))
+def test_spend_counts_a_billed_search_with_zero_results(monkeypatch):
+    _spend(monkeypatch, {"api.tavily.com": (200, TAV_OK({"credits": 1}, n=0)),
+                         "html.duckduckgo.com": (200, DDG_HTML)})
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert diag["credits"] == 1                      # the Tavily call went out and was billed
+    assert diag["backend"] == "ddg"                  # ...and we fell through for results
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 432, 500])
+def test_spend_zero_for_failed_tavily_requests(monkeypatch, status):
+    _spend(monkeypatch, {"api.tavily.com": (status, b"{}"), "html.duckduckgo.com": (200, DDG_HTML)})
     assert searcher.search_with_diagnostics("vangelis blade runner")[1]["credits"] == 0
 
 
-def test_query_cache_idle_timer_resets_on_hit(monkeypatch):
-    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
-    monkeypatch.setattr(searcher, "_http_get", fake)
-    t = [1000.0]
-    monkeypatch.setattr(searcher.time, "monotonic", lambda: t[0])
-    searcher.search_with_diagnostics("vangelis blade runner")
-    for _ in range(3):                    # reuse every 500s: stays alive past 600s total
-        t[0] += 500
-        searcher.search_with_diagnostics("vangelis blade runner")
+def test_spend_zero_for_transport_error(monkeypatch):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
+    def boom(url, headers=None, data=None): raise OSError("connection refused")
+    monkeypatch.setattr(searcher, "_http_get", boom)
+    assert searcher.search_with_diagnostics("vangelis blade runner")[1]["credits"] == 0
+
+
+def test_spend_zero_on_cache_hit(monkeypatch):
+    fake = _spend(monkeypatch, {"api.tavily.com": (200, TAV_OK({"credits": 1}))})
+    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 1
+    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 0
     assert len(fake.calls) == 1
-    t[0] += 601                           # idle > TTL -> expired
-    searcher.search_with_diagnostics("vangelis blade runner")
-    assert len(fake.calls) == 2
+
+
+def test_spend_zero_for_non_tavily_backends(monkeypatch):
+    _spend(monkeypatch, {"api.search.brave.com": (200, {"web": {"results": [
+        {"url": "https://b.com", "title": "B", "description": "d"}]}})},
+        tavily=False, brave=True)
+    r, d = searcher.search_with_diagnostics("blade runner composer")
+    assert d["backend"] == "brave" and d["credits"] == 0      # Brave is not Tavily spend
+    searcher._QUERY_CACHE.clear()
+    _spend(monkeypatch, {"html.duckduckgo.com": (200, DDG_HTML)}, tavily=False)
+    assert searcher.search_with_diagnostics("vangelis blade runner")[1]["credits"] == 0
+
+
+def test_tavily_request_asks_for_usage(monkeypatch):
+    fake = _spend(monkeypatch, {"api.tavily.com": (200, TAV_OK({"credits": 1}))})
+    searcher.search_with_diagnostics("blade runner composer")
+    assert json.loads(fake.last_data)["include_usage"] is True

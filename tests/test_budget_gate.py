@@ -92,6 +92,7 @@ def test_cached_only_ranks_cached_pages_without_searching_or_budget(monkeypatch,
     assert "29.1 million" in r["results"][0]["content"]
     assert r["results"][0]["metadata"]["url_or_path"] == "https://e.com/ts"
     assert b._load()["calls"] == []                      # no rate slot consumed
+    assert b._load()["credits"] == 0                     # and no spend
 
 
 def test_cached_only_with_empty_cache_says_so(monkeypatch):
