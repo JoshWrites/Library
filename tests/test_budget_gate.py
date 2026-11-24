@@ -41,3 +41,24 @@ def test_within_budget_charges_credits_and_counts_call(monkeypatch, tmp_path):
     assert r["layer"] == "error" and r.get("code") != "budget_exhausted"
     s = b._load()
     assert s["credits"] == 1 and len(s["calls"]) == 1
+
+
+def test_short_wait_is_paced_and_flagged(monkeypatch, tmp_path):
+    class C:                                   # fake clock whose sleep() advances time
+        t = time.time()
+        def __call__(self): return self.t
+        def sleep(self, s): self.t += s; slept.append(s)
+    slept: list = []
+    c = C()
+    b = Budget(tmp_path / "b.json", monthly_credits=99, max_calls=99,
+               window_sec=600, min_gap_sec=15, clock=c)
+    b.record_call()                            # a call "just now" -> ~15s gap
+    real = b.acquire
+    monkeypatch.setattr(b, "acquire", lambda max_wait=90: real(sleep=c.sleep, max_wait=max_wait))
+    monkeypatch.setattr(server, "_budget", b)
+    monkeypatch.setattr(server, "search_with_diagnostics",
+                        lambda q: ([], {"backend": "", "credits": 0,
+                                        "unresponsive_engines": [], "errors": []}))
+    r = server.research("anything at all here")
+    assert slept and 0 < sum(slept) <= 15
+    assert r["paced"]["waited_sec"] >= 1 and "tell the user" in r["paced"]["note"].lower()

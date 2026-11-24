@@ -12,7 +12,9 @@ budget file must never take search down.
 
 Env (all optional):
   LIBRARY_BUDGET_MONTHLY_CREDITS  default 800   (Tavily free tier is 1000)
-  LIBRARY_BUDGET_MAX_CALLS        default 6
+  LIBRARY_BUDGET_MAX_CALLS        default 12
+  LIBRARY_BUDGET_MIN_GAP_SEC      default 15  (minimum spacing between searches)
+  LIBRARY_BUDGET_MAX_WAIT_SEC     default 90  (longest pause before refusing)
   LIBRARY_BUDGET_WINDOW_SEC       default 600
   LIBRARY_STATE_DIR               default ~/.local/state/library
 """
@@ -27,12 +29,14 @@ from typing import Any, Callable
 
 class Budget:
     def __init__(self, path: pathlib.Path, monthly_credits: int, max_calls: int,
-                 window_sec: int, clock: Callable[[], float] = time.time):
+                 window_sec: int, clock: Callable[[], float] = time.time,
+                 min_gap_sec: float = 0):
         self.path = pathlib.Path(path)
         self.monthly_credits = monthly_credits
         self.max_calls = max_calls
         self.window_sec = window_sec
         self.clock = clock
+        self.min_gap_sec = min_gap_sec
 
     @classmethod
     def from_env(cls) -> "Budget":
@@ -40,8 +44,9 @@ class Budget:
                          or "~/.local/state/library").expanduser()
         return cls(d / "budget.json",
                    int(os.environ.get("LIBRARY_BUDGET_MONTHLY_CREDITS") or 800),
-                   int(os.environ.get("LIBRARY_BUDGET_MAX_CALLS") or 6),
-                   int(os.environ.get("LIBRARY_BUDGET_WINDOW_SEC") or 600))
+                   int(os.environ.get("LIBRARY_BUDGET_MAX_CALLS") or 12),
+                   int(os.environ.get("LIBRARY_BUDGET_WINDOW_SEC") or 600),
+                   min_gap_sec=float(os.environ.get("LIBRARY_BUDGET_MIN_GAP_SEC") or 15))
 
     # -- state ---------------------------------------------------------------
     def _month(self) -> str:
@@ -93,6 +98,36 @@ class Budget:
                     "resets_in_sec": max(1, int(free - now)),
                     "resets_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(free))}
         return None
+
+    def acquire(self, sleep: Callable[[float], None] = time.sleep,
+                max_wait: float = 90) -> tuple[dict[str, Any] | None, float]:
+        """Take a search slot, pacing instead of refusing when the wait is short.
+
+        Returns (blocked, waited_sec). blocked is None when a slot was taken
+        (the call is recorded). Spend exhaustion is never waited out; a rate
+        wait longer than max_wait is refused so the tool call can't time out.
+        """
+        waited = 0.0
+        while True:
+            blocked = self.check()
+            now = self.clock()
+            s = self._load()
+            gap_wait = 0.0
+            if s["calls"] and self.min_gap_sec:
+                gap_wait = max(0.0, max(s["calls"]) + self.min_gap_sec - now)
+            if blocked and blocked["kind"] == "spend":
+                return blocked, waited
+            need = max(gap_wait, blocked["resets_in_sec"] if blocked else 0)
+            if need <= 0:
+                self.record_call()
+                return None, waited
+            if waited + need > max_wait:
+                return (blocked or {"kind": "rate", "reason": "searches are being paced",
+                                    "resets_in_sec": int(need),
+                                    "resets_at": time.strftime("%Y-%m-%d %H:%M",
+                                                               time.localtime(now + need))}), waited
+            sleep(need)
+            waited += need
 
     def record_call(self) -> None:
         s = self._load()

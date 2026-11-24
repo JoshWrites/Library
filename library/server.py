@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import functools
 import time
 from pathlib import Path
 from typing import Any
@@ -135,14 +136,52 @@ def _search_failure_message(diag: dict) -> str:
 mcp = FastMCP("library")
 
 
+def _paced(fn):
+    """Take a search slot before running: pace if the wait is short, refuse if not.
+
+    Pacing is what lets a many-call workflow (e.g. a deep-research run) share
+    the budget: it just takes longer. The response carries a `paced` note so
+    the model can tell the user what is happening.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        max_wait = float(os.environ.get("LIBRARY_BUDGET_MAX_WAIT_SEC") or 90)
+        blocked, waited = _budget.acquire(max_wait=max_wait)
+        if blocked:
+            _log("budget_blocked", kind=blocked["kind"], reason=blocked["reason"])
+            return _budget_error(blocked)
+        if waited > 0:
+            _log("paced", waited_sec=round(waited, 1))
+        result = fn(*args, **kwargs)
+        if waited > 0 and isinstance(result, dict):
+            result["paced"] = {
+                "waited_sec": round(waited),
+                "note": f"Library paused {round(waited)}s before searching to stay "
+                        "within its search budget. Tell the user briefly that searches "
+                        "are being paced and why, so a slow run is not mistaken for "
+                        "a hang."}
+        return result
+    return wrapper
+
+
 @mcp.tool()
+@_paced
 def research(
     question: str,
     max_sources: int = DEFAULT_MAX_SOURCES,
     return_chunks: bool = False,
     force_refresh: bool = False,
 ) -> dict:
-    """Answer a research question from the web.
+    """Answer a research question from the web, with cited sources.
+
+    Use this for a question, or a few related questions (up to ~3), that need
+    information from several web sources: facts, comparisons, history,
+    reception/opinion, current docs. It searches, fetches and ranks pages and
+    returns a short sourced answer, so it costs far less context than reading
+    pages yourself. For a broad multi-part topic that needs a written report
+    (4+ separate sub-questions), use the deep-research skill and have its
+    researchers call this tool for their searching. Searches are paced and
+    budgeted; if a response says `paced`, tell the user why it is slow.
 
     Returns a summary by default. If the summary is insufficient, call again
     with return_chunks=True to get the ranked raw chunks (same round -- does
@@ -176,12 +215,6 @@ def research(
     t0 = time.time()
     _log("research_start", question=question, max_sources=max_sources,
          return_chunks=return_chunks, force_refresh=force_refresh)
-
-    blocked = _budget.check()
-    if blocked:
-        _log("budget_blocked", kind=blocked["kind"], reason=blocked["reason"])
-        return _budget_error(blocked)
-    _budget.record_call()
 
     all_results, search_diag = search_with_diagnostics(question)
     _budget.charge(search_diag.get("credits", 0))
