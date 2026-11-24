@@ -236,3 +236,18 @@ def test_free_backend_and_failed_paid_call_cost_nothing(monkeypatch):
     monkeypatch.setattr(searcher, "_http_get", _router({
         "api.tavily.com": (500, b"{}"), "html.duckduckgo.com": (200, DDG_HTML)}))
     assert searcher.search_with_diagnostics("vangelis blade runner")[1]["credits"] == 0
+
+
+def test_query_cache_idle_timer_resets_on_hit(monkeypatch):
+    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    t = [1000.0]
+    monkeypatch.setattr(searcher.time, "monotonic", lambda: t[0])
+    searcher.search_with_diagnostics("vangelis blade runner")
+    for _ in range(3):                    # reuse every 500s: stays alive past 600s total
+        t[0] += 500
+        searcher.search_with_diagnostics("vangelis blade runner")
+    assert len(fake.calls) == 1
+    t[0] += 601                           # idle > TTL -> expired
+    searcher.search_with_diagnostics("vangelis blade runner")
+    assert len(fake.calls) == 2

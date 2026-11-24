@@ -62,3 +62,41 @@ def test_short_wait_is_paced_and_flagged(monkeypatch, tmp_path):
     r = server.research("anything at all here")
     assert slept and 0 < sum(slept) <= 15
     assert r["paced"]["waited_sec"] >= 1 and "tell the user" in r["paced"]["note"].lower()
+
+
+# --- cached_only: rank over already-fetched pages; free, no search, no slot ---
+
+from library.cache import CachedEntry
+from library.chunkers import Chunk
+
+
+def _seed(server_mod):
+    t = time.time()
+    chunks = [Chunk(0, "Toy Story opened to $29.1 million in its first weekend.", (0, 10), {}),
+              Chunk(1, "Rotten Tomatoes lists a 100% critics score.", (10, 20), {})]
+    server_mod._cache.put(CachedEntry(entry_id="w_t", source="web", label="https://e.com/ts",
+                                      chunks=chunks, embeddings=[[1.0, 0.0], [0.0, 1.0]],
+                                      fetch_time=t))
+
+
+def test_cached_only_ranks_cached_pages_without_searching_or_budget(monkeypatch, tmp_path):
+    from library.cache import Cache
+    monkeypatch.setattr(server, "_cache", Cache(ttl_sec=600))
+    _seed(server)
+    b = Budget(tmp_path / "b.json", monthly_credits=0, max_calls=0, window_sec=600)  # everything exhausted
+    monkeypatch.setattr(server, "_budget", b)
+    monkeypatch.setattr(server, "search_with_diagnostics", _no_search)
+    monkeypatch.setattr(server, "embed_one", lambda q: [1.0, 0.0])
+    r = server.research("opening weekend box office", return_chunks=True, cached_only=True)
+    assert r["layer"] == "chunks"
+    assert "29.1 million" in r["results"][0]["content"]
+    assert r["results"][0]["metadata"]["url_or_path"] == "https://e.com/ts"
+    assert b._load()["calls"] == []                      # no rate slot consumed
+
+
+def test_cached_only_with_empty_cache_says_so(monkeypatch):
+    from library.cache import Cache
+    monkeypatch.setattr(server, "_cache", Cache(ttl_sec=600))
+    monkeypatch.setattr(server, "search_with_diagnostics", _no_search)
+    r = server.research("anything at all here", cached_only=True)
+    assert r["layer"] == "error" and "no cached pages" in r["error"].lower()

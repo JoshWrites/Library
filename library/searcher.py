@@ -78,6 +78,7 @@ _MIN_INTERVAL = {"tavily": 1.0, "brave": 1.1, "ddg": 5.0, "searxng": 1.0}
 _LAST_CALL: dict[str, float] = {}
 
 # Short in-memory cache so a retried/duplicated question costs no new request.
+# Idle TTL: each reuse resets the timer; unused for CACHE_TTL_SEC = purged.
 # Deliberately not persisted (Brave API terms: transient use only).
 CACHE_TTL_SEC = 600
 _QUERY_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
@@ -225,6 +226,7 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
             hit = _QUERY_CACHE.get((backend, q))
             if hit and time.monotonic() - hit[0] < CACHE_TTL_SEC:
                 batch = hit[1]
+                _QUERY_CACHE[(backend, q)] = (time.monotonic(), batch)   # idle timer resets
             else:
                 _pace(backend)
                 try:

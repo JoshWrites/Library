@@ -4,7 +4,8 @@ Holds CachedEntry objects for both local files and web pages.
 Keyed by entry_id; secondary lookup by label (path or URL).
 
 File entries: keyed by make_file_id(path, mtime). Stale on mtime change.
-Web entries:  keyed by make_web_id(url, fetch_time). Never auto-expire;
+Web entries:  keyed by make_web_id(url, fetch_time). Expire after ttl_sec
+              without being used (every get/lookup resets the timer);
               force_refresh bypasses cache at the tool level.
 """
 from __future__ import annotations
@@ -42,27 +43,51 @@ def make_web_id(url: str, fetch_time: float) -> str:
 
 
 class Cache:
-    def __init__(self, max_entries: int = MAX_CACHED_ENTRIES) -> None:
+    def __init__(self, max_entries: int = MAX_CACHED_ENTRIES,
+                 ttl_sec: Optional[float] = None, clock=time.time) -> None:
         self._entries: OrderedDict[str, CachedEntry] = OrderedDict()
         self._max = max_entries
+        self._ttl = ttl_sec          # idle TTL for web entries; None = never expire
+        self._clock = clock
+
+    def _sweep(self) -> None:
+        """Drop web entries unused for longer than the idle TTL."""
+        if not self._ttl:
+            return
+        now = self._clock()
+        for eid in [e.entry_id for e in self._entries.values()
+                    if e.source == "web" and now - e.last_accessed > self._ttl]:
+            self._entries.pop(eid, None)
+
+    def web_entries(self) -> list[CachedEntry]:
+        """All live web entries (oldest first); using them resets their idle timers."""
+        self._sweep()
+        now = self._clock()
+        out = [e for e in self._entries.values() if e.source == "web"]
+        for e in out:
+            e.last_accessed = now
+        return out
 
     def get(self, entry_id: str) -> Optional[CachedEntry]:
+        self._sweep()
         entry = self._entries.get(entry_id)
         if entry is None:
             return None
         self._entries.move_to_end(entry_id)
-        entry.last_accessed = time.time()
+        entry.last_accessed = self._clock()
         return entry
 
     def get_by_label(self, label: str) -> Optional[CachedEntry]:
+        self._sweep()
         for entry in reversed(list(self._entries.values())):
             if entry.label == label:
                 self._entries.move_to_end(entry.entry_id)
-                entry.last_accessed = time.time()
+                entry.last_accessed = self._clock()
                 return entry
         return None
 
     def put(self, entry: CachedEntry) -> None:
+        self._sweep()
         self._entries[entry.entry_id] = entry
         self._entries.move_to_end(entry.entry_id)
         while len(self._entries) > self._max:
@@ -106,6 +131,7 @@ class Cache:
         return None
 
     def stats(self) -> dict:
+        self._sweep()
         return {
             "cached_entries": len(self._entries),
             "max_entries": self._max,

@@ -43,6 +43,7 @@ import json
 import os
 import sys
 import functools
+import inspect
 import time
 from pathlib import Path
 from typing import Any
@@ -83,7 +84,7 @@ def _log(event: str, **fields: Any) -> None:
 
 # ── Shared pipeline helpers ───────────────────────────────────────────────────
 
-_cache = Cache()
+_cache = Cache(ttl_sec=float(os.environ.get("LIBRARY_CACHE_IDLE_TTL_SEC") or 600))
 _budget = Budget.from_env()
 
 
@@ -143,8 +144,12 @@ def _paced(fn):
     the budget: it just takes longer. The response carries a `paced` note so
     the model can tell the user what is happening.
     """
+    sig = inspect.signature(fn)
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        if sig.bind(*args, **kwargs).arguments.get("cached_only"):
+            return fn(*args, **kwargs)     # reads local cache only: no search, no budget
         max_wait = float(os.environ.get("LIBRARY_BUDGET_MAX_WAIT_SEC") or 90)
         blocked, waited = _budget.acquire(max_wait=max_wait)
         if blocked:
@@ -171,6 +176,7 @@ def research(
     max_sources: int = DEFAULT_MAX_SOURCES,
     return_chunks: bool = False,
     force_refresh: bool = False,
+    cached_only: bool = False,
 ) -> dict:
     """Answer a research question from the web, with cited sources.
 
@@ -204,6 +210,11 @@ def research(
         max_sources: Number of sources to fetch and consult (default 5, max 8).
         return_chunks: If True, return ranked chunks instead of summary.
         force_refresh: If True, bypass cache and re-fetch all sources.
+        cached_only: If True, do NOT search: rank this question over the pages
+            already fetched by earlier calls (kept ~10 min after last use).
+            Free (no search credit, no rate slot). Use with return_chunks=True
+            for exact figures/quotes after a summary call, even with a
+            reworded question.
 
     Returns:
         Summary layer: {"layer": "summary", "query": ..., "summary": ...,
@@ -216,65 +227,79 @@ def research(
     _log("research_start", question=question, max_sources=max_sources,
          return_chunks=return_chunks, force_refresh=force_refresh)
 
-    all_results, search_diag = search_with_diagnostics(question)
-    _budget.charge(search_diag.get("credits", 0))
-    _log("search_done", backend=search_diag.get("backend"),
-         credits=search_diag.get("credits", 0))
-    if not all_results:
-        _log("search_empty", **search_diag)
-        return _error(_search_failure_message(search_diag))
-
-    picked = rank_results(all_results, question, max_sources)
-    if not picked:
-        _log("search_irrelevant", pool=len(all_results), **search_diag)
-        return _error("Search returned results but none were relevant to the "
-                      "question; refine the query or use webfetch on a known URL")
-    _log("picked", count=len(picked), urls=[p.get("url") for p in picked])
-
     all_chunks: list = []
     all_embeddings: list = []
     source_map: list[dict] = []
 
-    for r in picked:
-        url = r.get("url", "")
-        if not url:
-            continue
+    if cached_only:
+        # Rank the question over pages already fetched (and not yet idle-expired).
+        # No search, no credit, no rate slot; every page used gets its timer reset.
+        for entry in _cache.web_entries():
+            all_chunks.extend(entry.chunks)
+            all_embeddings.extend(entry.embeddings)
+            source_map.extend([{"url_or_path": entry.label, "title": entry.label}]
+                              * len(entry.chunks))
+        if not all_chunks:
+            return _error("No cached pages to search: none fetched yet, or they expired "
+                          "after 10 minutes unused. Run a normal library_research call "
+                          "first.")
+        _log("cached_only", pages=len({m["url_or_path"] for m in source_map}))
+    else:
+        all_results, search_diag = search_with_diagnostics(question)
+        _budget.charge(search_diag.get("credits", 0))
+        _log("search_done", backend=search_diag.get("backend"),
+             credits=search_diag.get("credits", 0))
+        if not all_results:
+            _log("search_empty", **search_diag)
+            return _error(_search_failure_message(search_diag))
 
-        cached = None if force_refresh else _cache.get_by_label(url)
+        picked = rank_results(all_results, question, max_sources)
+        if not picked:
+            _log("search_irrelevant", pool=len(all_results), **search_diag)
+            return _error("Search returned results but none were relevant to the "
+                          "question; refine the query or use webfetch on a known URL")
+        _log("picked", count=len(picked), urls=[p.get("url") for p in picked])
 
-        if cached is not None:
-            _log("web_cache_hit", url=url)
-            entry = cached
-        else:
-            try:
-                title, text = fetch_and_extract(url)
-            except FetchError as e:
-                _log("fetch_error", url=url, error=str(e))
+        for r in picked:
+            url = r.get("url", "")
+            if not url:
                 continue
 
-            _, chunks = chunk_file(url + ".md", text)
-            try:
-                embeddings = _embed_chunks([c.content for c in chunks])
-            except EmbedderError as e:
-                _log("embed_error", url=url, error=str(e))
-                continue
+            cached = None if force_refresh else _cache.get_by_label(url)
 
-            fetch_time = time.time()
-            entry_id = make_web_id(url, fetch_time)
-            entry = CachedEntry(
-                entry_id=entry_id,
-                source="web",
-                label=url,
-                chunks=chunks,
-                embeddings=embeddings,
-                fetch_time=fetch_time,
-            )
-            _cache.put(entry)
-            _log("web_cached", url=url, entry_id=entry_id, n_chunks=len(chunks))
+            if cached is not None:
+                _log("web_cache_hit", url=url)
+                entry = cached
+            else:
+                try:
+                    title, text = fetch_and_extract(url)
+                except FetchError as e:
+                    _log("fetch_error", url=url, error=str(e))
+                    continue
 
-        all_chunks.extend(entry.chunks)
-        all_embeddings.extend(entry.embeddings)
-        source_map.extend([{"url_or_path": url, "title": r.get("title", url)}] * len(entry.chunks))
+                _, chunks = chunk_file(url + ".md", text)
+                try:
+                    embeddings = _embed_chunks([c.content for c in chunks])
+                except EmbedderError as e:
+                    _log("embed_error", url=url, error=str(e))
+                    continue
+
+                fetch_time = time.time()
+                entry_id = make_web_id(url, fetch_time)
+                entry = CachedEntry(
+                    entry_id=entry_id,
+                    source="web",
+                    label=url,
+                    chunks=chunks,
+                    embeddings=embeddings,
+                    fetch_time=fetch_time,
+                )
+                _cache.put(entry)
+                _log("web_cached", url=url, entry_id=entry_id, n_chunks=len(chunks))
+
+            all_chunks.extend(entry.chunks)
+            all_embeddings.extend(entry.embeddings)
+            source_map.extend([{"url_or_path": url, "title": r.get("title", url)}] * len(entry.chunks))
 
     if not all_chunks:
         return _error("no sources could be fetched or embedded")
@@ -311,7 +336,15 @@ def research(
     ]
     result = summarize(question, top_chunks_for_summary)
     _log("research_done", confidence=result.confidence, elapsed_sec=round(time.time() - t0, 2))
-    return result.to_dict(question)
+    out = result.to_dict(question)
+    if not cached_only:
+        pages = len({m["url_or_path"] for m in source_map})
+        out["follow_up"] = (
+            f"{pages} full pages are cached (kept 10 min after last use). Need exact "
+            "figures, dates or quotes? Call library_research with the SAME or a "
+            "reworded question plus return_chunks=True and cached_only=True: it "
+            "reads those pages, with no new search and no credit.")
+    return out
 
 
 @mcp.tool()
