@@ -97,10 +97,10 @@ def test_small_pages_are_sent_whole():
 
 def test_lean_form_is_compact_and_machine_oriented():
     import json as _json
-    out = dossier.build("q", [{"url": "https://a.com", "title": "A", "text": "In 1995 it made $29.1 million. It made $29.1 million!", "hits": []}],
+    out = dossier.build("q", [{"url": "https://a.com", "title": "A", "text": "In 1995 it made $29.1 million. In 1995 it made $29.1 million!", "hits": []}],
                         chat=lambda m, n, t: _json.dumps({"facts": [
                             {"text": "In 1995 it made $29.1 million.", "source": "S1", "when": "1995"},
-                            {"text": "It made $29.1 million!", "source": "S1"}],
+                            {"text": "In 1995 it made $29.1 million!", "source": "S1"}],
                             "quotes": [], "gaps": "no reviews"}))
     lean = dossier.lean(out)
     assert lean["layer"] == "facts" and lean["facts"] == [["S1", "In 1995 it made $29.1 million.", "1995"]]
