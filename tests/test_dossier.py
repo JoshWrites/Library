@@ -116,3 +116,12 @@ def test_looking_for_reaches_the_summarizer_and_empty_findings_are_valid():
     out = dossier.build("q", PAGES, chat=chat, looking_for="release-era box office only")
     assert "looking for: release-era box office only" in seen["user"]
     assert out["facts"] == [] and "summary" not in dossier.lean(out)
+
+
+def test_empty_findings_always_explain_themselves():
+    pg = [{"url": "https://a.com", "title": "A", "text": "It opened big.", "hits": []}]
+    nothing = dossier.lean(dossier.build("q", pg, chat=lambda m, n, t: json.dumps({"findings": []})))
+    assert "held nothing" in nothing["note"]
+    bad = dossier.lean(dossier.build("q", pg, chat=lambda m, n, t: json.dumps(
+        {"findings": [{"text": "It opened to $9 million.", "source": "S1"}]})))
+    assert "failed verification" in bad["note"] and bad["removed"] == 1

@@ -141,6 +141,10 @@ def lean(out: dict) -> dict:
         "removed": len(v["dropped"]), "check": v["model_check"],
         "can_escalate": True,
     }
+    if not res["findings"]:
+        why = (f"all {res['removed']} candidate statements failed verification against the pages"
+               if res["removed"] else "the pages held nothing for this need")
+        res["note"] = f"{res['note']} ({why})".strip()
     if not res["note"]:
         del res["note"]
     return res
