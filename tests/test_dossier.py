@@ -93,3 +93,22 @@ def test_small_pages_are_sent_whole():
     dossier.build("q", PAGES, chat=chat)
     sent = chat.seen[-1]["content"]
     assert PAGE1 in sent and PAGE2 in sent
+
+
+def test_lean_form_is_compact_and_machine_oriented():
+    import json as _json
+    out = dossier.build("q", [{"url": "https://a.com", "title": "A", "text": "In 1995 it made $29.1 million. It made $29.1 million!", "hits": []}],
+                        chat=lambda m, n, t: _json.dumps({"facts": [
+                            {"text": "In 1995 it made $29.1 million.", "source": "S1", "when": "1995"},
+                            {"text": "It made $29.1 million!", "source": "S1"}],
+                            "quotes": [], "gaps": "no reviews"}))
+    lean = dossier.lean(out)
+    assert lean["layer"] == "facts" and lean["facts"] == [["S1", "In 1995 it made $29.1 million.", "1995"]]
+    assert lean["src"] == {"S1": "https://a.com"} and lean["gaps"] == "no reviews"
+    assert "summary" not in lean and "verification" not in lean and lean["removed"] == 0
+
+
+def test_when_tag_kept_only_if_stated_in_the_fact_text():
+    assert dossier._when("1995", "In 1995 it opened big.") == "1995"
+    assert dossier._when("1995", "It holds a 100% rating.") == ""
+    assert dossier._when("today", "It holds a 100% rating.") == ""

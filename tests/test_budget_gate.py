@@ -122,13 +122,13 @@ def test_summary_uses_dossier_when_available(monkeypatch):
     def fake_build(question, pages, **kw):
         seen["pages"] = pages
         return {"layer": "summary", "query": question, "summary": "- ok", "facts": [], "quotes": [],
-                "sources": [], "confidence": "high", "notes": "", "can_escalate": True,
+                "sources": [], "confidence": "high", "notes": "", "gaps": "", "can_escalate": True,
                 "verification": {"facts_in": 1, "facts_kept": 1, "quotes_in": 0,
-                                 "quotes_kept": 0, "dropped": []}}
+                                 "quotes_kept": 0, "model_check": "ok", "dropped": []}}
     monkeypatch.setattr(server._dossier, "build", fake_build)
     monkeypatch.setattr(server, "summarize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("fallback used")))
     r = server.research("opening weekend", cached_only=True)
-    assert r["summary"] == "- ok"
+    assert r["layer"] == "facts" and r["check"] == "ok"
     p = seen["pages"][0]
     assert p["url"] == "https://e.com/ts" and "29.1" in p["text"] and p["hits"]
 

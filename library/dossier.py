@@ -34,7 +34,7 @@ _SYSTEM = """\
 You extract evidence for a question from numbered sources (S1, S2, ...). Use ONLY the
 sources; add no outside knowledge. Output ONLY valid JSON, no fences, no prose:
 
-{"facts": [{"text": "<one self-contained sentence>", "source": "S1"}],
+{"facts": [{"text": "<one self-contained sentence>", "source": "S1", "when": "<year or period the statement is about, only if the source says; else empty>"}],
  "quotes": [{"text": "<exact excerpt, at most 25 words>", "source": "S1"}],
  "gaps": "<what the sources do NOT cover that the question asks for, or empty>"}
 
@@ -42,6 +42,8 @@ Rules:
 - At most 15 facts and 6 quotes. Prefer concrete figures, dates, names, scores, awards.
 - Each fact states ONE claim taken from ONE source. Copy numbers exactly as written there.
 - Quotes must be copied character-for-character from the source.
+- If the question has several parts or compares things (then vs now, A vs B), cover EACH part
+  with its own facts; name any uncovered part in gaps. Never state the same fact twice.
 - Skip anything irrelevant to the question. If the sources do not answer it, say so in gaps.
 """
 
@@ -106,6 +108,45 @@ def _parse(raw: str) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _is_dup(text: str, url: str, facts: list[dict]) -> bool:
+    a = set(_WORD.findall(text.lower()))
+    for f in facts:
+        b = set(_WORD.findall(f["text"].lower()))
+        if a and b and len(a & b) / len(a | b) >= 0.75:
+            return True
+    return False
+
+
+def _when(raw: Any, text: str) -> str:
+    """Keep the period tag only if the fact's own text states it (models guess otherwise)."""
+    w = str(raw or "").strip()[:30]
+    return w if w and w.lower() in text.lower() else ""
+
+
+def lean(out: dict) -> dict:
+    """Compact machine-oriented form of a dossier result. Only the calling model reads
+    it, so: no prose summary, no dropped-statement text, rows as arrays, sources once."""
+    num = {s["url_or_path"]: f"S{i}" for i, s in enumerate(out["sources"], 1)}
+    used = {x["source_url"] for x in out["facts"] + out["quotes"]}
+    v = out["verification"]
+    res = {
+        "layer": "facts", "confidence": out["confidence"],
+        "src": {num[u]: u for u in num if u in used},
+        "facts": [[num[f["source_url"]], f["text"]] + ([f["when"]] if f.get("when") else [])
+                  for f in out["facts"]],
+        "quotes": [[num[q["source_url"]], q["text"]] for q in out["quotes"]],
+        "gaps": out.get("gaps", ""),
+        "removed": len(v["dropped"]), "check": v["model_check"],
+        "can_escalate": True,
+    }
+    if not res["gaps"]:
+        del res["gaps"]
+    return res
+
+
 def build(question: str, pages: list[dict], chat: Callable | None = None,
           budget_tokens: int | None = None, checker: Callable | None = None,
           threshold: float = 0.97) -> dict | None:
@@ -140,7 +181,10 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
             dropped.append({"text": text, "why": f"unknown source {sid}"}); continue
         ok, why = verify_fact(text, page["text"])
         if ok:
-            facts.append({"text": text, "source": sid, "source_url": page["url"]})
+            if _is_dup(text, page["url"], facts):
+                continue
+            facts.append({"text": text, "source": sid, "source_url": page["url"],
+                          "when": _when(f.get("when"), text)})
         else:
             dropped.append({"text": text, "why": why})
 
@@ -200,7 +244,7 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
     return {
         "layer": "summary", "query": question, "summary": summary,
         "facts": facts, "quotes": quotes, "sources": sources,
-        "confidence": confidence, "notes": notes,
+        "confidence": confidence, "notes": notes, "gaps": str(parsed.get("gaps") or "").strip(),
         "verification": {"facts_in": len(raw_facts), "facts_kept": len(facts),
                          "quotes_in": len(raw_quotes), "quotes_kept": len(quotes),
                          "model_check": model_check, "dropped": dropped},

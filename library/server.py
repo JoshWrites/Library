@@ -237,7 +237,7 @@ def research(
             reworded question.
 
     Returns:
-        Summary layer: {"layer": "summary", "query": ..., "summary": ...,
+        Facts layer (web research): {"layer": "facts", "confidence": ..., "src": {"S1": url}, "facts": [[src, text, when?]], "quotes": [[src, text]], "gaps": ..., "removed": N, "check": ..., "can_escalate": true}. Facts are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
                         "sources": [...], "confidence": ..., "notes": ..., "can_escalate": true}
         Chunk layer:   {"layer": "chunks", "query": ..., "results": [...], "can_escalate": false}
         Error layer:   {"layer": "error", "error": ..., "can_escalate": false}
@@ -366,20 +366,24 @@ def research(
                    if _nli.ENABLED else None)
         out = (_dossier.build(question, pages, checker=checker, threshold=_nli.THRESHOLD)
                if pages else None)
+        if out is not None:
+            v = out["verification"]
+            _log("dossier_verified", facts_in=v["facts_in"], facts_kept=v["facts_kept"],
+                 quotes_in=v["quotes_in"], quotes_kept=v["quotes_kept"],
+                 model_check=v["model_check"],
+                 dropped=[{"why": d["why"], "text": d["text"][:80]} for d in v["dropped"]])
+            out = _dossier.lean(out)
         _log("dossier", used=out is not None, elapsed_sec=round(time.time() - t0, 2),
-             **({"kept": out["verification"]["facts_kept"] + out["verification"]["quotes_kept"],
-                 "dropped": len(out["verification"]["dropped"])} if out else {}))
+             **({"kept": len(out["facts"]) + len(out["quotes"]), "dropped": out["removed"]}
+                if out else {}))
     if out is None:                          # model offline/garbage/no page text: chunk summary
         result = summarize(question, top_chunks_for_summary)
         out = result.to_dict(question)
-    _log("research_done", confidence=out["confidence"], elapsed_sec=round(time.time() - t0, 2))
+    _log("research_done", confidence=out.get("confidence"), elapsed_sec=round(time.time() - t0, 2))
     if not cached_only:
         pages = len({m["url_or_path"] for m in source_map})
-        out["follow_up"] = (
-            f"{pages} full pages are cached (kept 10 min after last use). Need exact "
-            "figures, dates or quotes? Call library_research with the SAME or a "
-            "reworded question plus return_chunks=True and cached_only=True: it "
-            "reads those pages, with no new search and no credit.")
+        out["follow_up"] = (f"{pages} pages cached 10 min. Exact figures/quotes or an uncovered "
+                            "part: re-call with return_chunks=True, cached_only=True (free).")
     return out
 
 
@@ -421,7 +425,7 @@ def read_file(
         return_chunks: If True, return ranked chunks instead of summary.
 
     Returns:
-        Summary layer: {"layer": "summary", "query": ..., "summary": ...,
+        Facts layer (web research): {"layer": "facts", "confidence": ..., "src": {"S1": url}, "facts": [[src, text, when?]], "quotes": [[src, text]], "gaps": ..., "removed": N, "check": ..., "can_escalate": true}. Facts are checked against the fetched pages, not against the truth. (Fallback summary layer: {"layer": "summary", "query": ..., "summary": ...,
                         "sources": [...], "confidence": ..., "notes": ..., "can_escalate": true}
         Chunk layer:   {"layer": "chunks", "query": ..., "results": [...], "can_escalate": false}
         Error layer:   {"layer": "error", "error": ..., "can_escalate": false}
