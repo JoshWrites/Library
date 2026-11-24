@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -72,16 +73,24 @@ def fetch_and_extract(url: str) -> tuple[str, str]:
             raw_bytes = r.read(MAX_BYTES)
             ctype = r.headers.get("Content-Type", "")
             charset = r.headers.get_content_charset() or "utf-8"
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        # URLError, socket timeouts, connection resets, truncated reads...
         raise FetchError(f"fetch failed: {e}") from e
 
     if "html" not in ctype and "text" not in ctype:
         raise FetchError(f"non-text content-type: {ctype}")
 
     raw_text = raw_bytes.decode(charset, errors="replace")
-    doc = Document(raw_text)
-    title = doc.short_title() or url
-    html = doc.summary(html_partial=True)
-    text = BeautifulSoup(html, "lxml").get_text(" ", strip=True)
+    if not raw_text.strip():
+        raise FetchError("empty response body")
+    try:
+        doc = Document(raw_text)
+        title = doc.short_title() or url
+        html = doc.summary(html_partial=True)
+        text = BeautifulSoup(html, "lxml").get_text(" ", strip=True)
+    except Exception as e:                      # lxml "Document is empty", bad markup...
+        raise FetchError(f"could not parse document: {e}") from e
     text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        raise FetchError("no extractable text")
     return title, text
