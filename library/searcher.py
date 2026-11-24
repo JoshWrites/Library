@@ -196,6 +196,7 @@ def _searxng(q: str) -> list[dict[str, Any]]:
     return results
 
 
+PAID_BACKENDS = frozenset(("tavily", "brave"))   # 1 credit per successful search
 _BACKEND_FUNCS = {"tavily": _tavily, "brave": _brave, "ddg": _ddg, "searxng": _searxng}
 
 
@@ -203,6 +204,7 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
     """Search via the configured backends; return (results, diagnostics).
 
     diagnostics:
+      credits              -- paid-API requests actually sent this call
       backend              -- which backend produced the results ("" if none)
       unresponsive_engines -- [[backend, reason], ...] for backends that failed
       errors               -- transport/parse exceptions (e.g. connection refused)
@@ -210,6 +212,7 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
     """
     unresponsive: list[list[str]] = []
     errors: list[str] = []
+    credits = 0          # paid requests actually sent (cache hits and failures are free)
     queries = query_variations(question)[:SEARCH_VARIATIONS]
     for backend in BACKENDS:
         fn = _BACKEND_FUNCS.get(backend)
@@ -232,11 +235,15 @@ def search_with_diagnostics(question: str) -> tuple[list[dict[str, Any]], dict[s
                 except Exception as e:
                     errors.append(f"{backend}: {type(e).__name__}: {e}")
                     break
+                if backend in PAID_BACKENDS:
+                    credits += 1
                 _QUERY_CACHE[(backend, q)] = (time.monotonic(), batch)
             pool.extend(dict(r, _query_position=i) for i, r in enumerate(batch[:10]))
         if pool:
-            return pool, {"backend": backend, "unresponsive_engines": unresponsive, "errors": errors}
-    return [], {"backend": "", "unresponsive_engines": unresponsive, "errors": errors}
+            return pool, {"backend": backend, "credits": credits,
+                          "unresponsive_engines": unresponsive, "errors": errors}
+    return [], {"backend": "", "credits": credits,
+                "unresponsive_engines": unresponsive, "errors": errors}
 
 
 def search(question: str) -> list[dict[str, Any]]:

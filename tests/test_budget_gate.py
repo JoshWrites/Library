@@ -1,0 +1,43 @@
+"""research() must refuse, with instructions for the model, when budget is gone."""
+from __future__ import annotations
+
+import time
+from library import server
+from library.budget import Budget
+
+
+def _exhausted(tmp_path, kind):
+    b = Budget(tmp_path / "b.json", monthly_credits=1 if kind == "spend" else 99,
+               max_calls=1 if kind == "rate" else 99, window_sec=600)
+    b.charge(1) if kind == "spend" else b.record_call()
+    return b
+
+
+def _no_search(*a, **k):
+    raise AssertionError("search must not run when budget is exhausted")
+
+
+def test_exhausted_budget_blocks_before_any_search(monkeypatch, tmp_path):
+    for kind in ("spend", "rate"):
+        monkeypatch.setattr(server, "_budget", _exhausted(tmp_path / kind, kind))
+        monkeypatch.setattr(server, "search_with_diagnostics", _no_search)
+        r = server.research("anything at all here")
+        assert r["layer"] == "error" and r["code"] == "budget_exhausted"
+        assert r["can_escalate"] is False
+        assert r["budget"]["kind"] == kind
+        text = r["next_step"].lower()
+        # model is told to ask the user, offering both options, and NOT to proceed alone
+        assert "tell the user" in text and "search" in text and "later" in text
+        assert "do not" in text
+
+
+def test_within_budget_charges_credits_and_counts_call(monkeypatch, tmp_path):
+    b = Budget(tmp_path / "b.json", monthly_credits=10, max_calls=5, window_sec=600)
+    monkeypatch.setattr(server, "_budget", b)
+    monkeypatch.setattr(server, "search_with_diagnostics",
+                        lambda q: ([], {"backend": "", "credits": 1,
+                                        "unresponsive_engines": [], "errors": []}))
+    r = server.research("anything at all here")       # empty results -> error layer
+    assert r["layer"] == "error" and r.get("code") != "budget_exhausted"
+    s = b._load()
+    assert s["credits"] == 1 and len(s["calls"]) == 1

@@ -61,6 +61,7 @@ from .exporters import EXPORT_FORMATS, ExportError, export_to_disk
 from .embedder import EmbedderError, cosine_similarity, embed_batch, embed_one
 from .fetcher import FetchError, fetch_and_extract
 from .opencode_state import get_active_session_state
+from .budget import Budget
 from .searcher import search_with_diagnostics, rank_results
 from .summarizer import summarize
 
@@ -82,6 +83,7 @@ def _log(event: str, **fields: Any) -> None:
 # ── Shared pipeline helpers ───────────────────────────────────────────────────
 
 _cache = Cache()
+_budget = Budget.from_env()
 
 
 def _embed_chunks(contents: list[str]) -> list[list[float]]:
@@ -94,6 +96,27 @@ def _embed_chunks(contents: list[str]) -> list[list[float]]:
 
 def _error(msg: str) -> dict:
     return {"layer": "error", "error": msg, "can_escalate": False}
+
+
+def _budget_error(blocked: dict) -> dict:
+    """Search budget gone: tell the model to ask the user rather than carry on."""
+    mins = max(1, blocked["resets_in_sec"] // 60)
+    when = f"about {mins} minute(s)" if mins < 120 else f"about {mins // 60} hour(s)"
+    return {
+        "layer": "error",
+        "code": "budget_exhausted",
+        "error": f"Library search is not available right now: {blocked['reason']}. "
+                 f"It frees up in {when} (around {blocked['resets_at']}).",
+        "can_escalate": False,
+        "budget": blocked,
+        "next_step": (
+            "Tell the user plainly that Library search is not available right now and "
+            "why, then offer exactly two options: (1) you search for it yourself with "
+            "webfetch (less efficient, uses more context), or (2) come back to this "
+            "question later once Library is available again. Do NOT retry "
+            "library_research and do NOT start searching on your own until the user "
+            "chooses."),
+    }
 
 
 def _search_failure_message(diag: dict) -> str:
@@ -154,7 +177,16 @@ def research(
     _log("research_start", question=question, max_sources=max_sources,
          return_chunks=return_chunks, force_refresh=force_refresh)
 
+    blocked = _budget.check()
+    if blocked:
+        _log("budget_blocked", kind=blocked["kind"], reason=blocked["reason"])
+        return _budget_error(blocked)
+    _budget.record_call()
+
     all_results, search_diag = search_with_diagnostics(question)
+    _budget.charge(search_diag.get("credits", 0))
+    _log("search_done", backend=search_diag.get("backend"),
+         credits=search_diag.get("credits", 0))
     if not all_results:
         _log("search_empty", **search_diag)
         return _error(_search_failure_message(search_diag))

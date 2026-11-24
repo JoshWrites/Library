@@ -219,3 +219,20 @@ def test_load_secrets_sets_missing_env_only(tmp_path, monkeypatch):
 
 def test_load_secrets_missing_file_is_fine(tmp_path):
     searcher._load_secrets(tmp_path / "nope.env")
+
+
+# --- credits accounting (feeds the spend budget) ---
+
+def test_paid_backend_reports_one_credit_then_zero_on_cache_hit(monkeypatch):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
+    monkeypatch.setattr(searcher, "_http_get", _router({"api.tavily.com": (200, {"results": [
+        {"url": "https://t.com", "title": "T", "content": "x"}]})}))
+    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 1
+    assert searcher.search_with_diagnostics("blade runner composer")[1]["credits"] == 0
+
+
+def test_free_backend_and_failed_paid_call_cost_nothing(monkeypatch):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
+    monkeypatch.setattr(searcher, "_http_get", _router({
+        "api.tavily.com": (500, b"{}"), "html.duckduckgo.com": (200, DDG_HTML)}))
+    assert searcher.search_with_diagnostics("vangelis blade runner")[1]["credits"] == 0
