@@ -1,6 +1,7 @@
 """Searcher tests -- no live SearxNG needed for unit tests."""
 from __future__ import annotations
 from library.searcher import query_variations, rank_results
+from library import searcher
 
 def test_query_variations_strips_stopwords():
     variations = query_variations("what is the best way to configure proxmox storage")
@@ -40,8 +41,181 @@ def test_rank_boosts_known_domains():
 
 def test_rank_respects_max_n():
     results = [
-        {"url": f"https://site{i}.com/page", "title": f"Title {i}", "_query_position": i}
+        {"url": f"https://site{i}.com/page", "title": f"Anything {i}", "_query_position": i}
         for i in range(10)
     ]
     ranked = rank_results(results, "anything", max_n=3)
     assert len(ranked) == 3
+
+
+# --- resilience: outages must be reported, irrelevant results dropped ---
+
+import json
+import pytest
+
+
+def test_rank_drops_irrelevant_results():
+    results = [
+        {"url": "https://support.canon.com/printer", "title": "Set a Printer as Default",
+         "content": "Windows printer settings", "_query_position": 0},
+    ]
+    assert rank_results(results, "composer of the Blade Runner soundtrack", max_n=5) == []
+
+
+def test_rank_keeps_relevance_found_in_snippet():
+    results = [
+        {"url": "https://example.org/x", "title": "Vangelis",
+         "content": "Greek composer; scored the Blade Runner soundtrack", "_query_position": 0},
+    ]
+    assert len(rank_results(results, "composer of the Blade Runner soundtrack", max_n=5)) == 1
+
+
+# --- backends: brave api -> ddg html -> searxng, paced + cached ---
+
+@pytest.fixture(autouse=True)
+def _isolate(monkeypatch):
+    searcher._QUERY_CACHE.clear()
+    searcher._LAST_CALL.clear()
+    monkeypatch.setattr(searcher, "_MIN_INTERVAL", {"tavily": 0, "brave": 0, "ddg": 0, "searxng": 0})
+    monkeypatch.setattr(searcher, "BRAVE_API_KEY", "")
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "")
+    monkeypatch.setattr(searcher, "BACKENDS", ("tavily", "brave", "ddg", "searxng"))
+    monkeypatch.setattr(searcher, "SEARCH_VARIATIONS", 1)
+
+
+def _router(table):
+    """Fake _http_get: table maps a URL substring to (status, body)."""
+    calls = []
+    def fake(url, headers=None, data=None):
+        calls.append(url)
+        fake.last_data = data
+        for key, (status, body) in table.items():
+            if key in url:
+                return status, (body if isinstance(body, bytes) else json.dumps(body).encode())
+        raise OSError("no route for " + url)
+    fake.calls = calls
+    return fake
+
+
+DDG_HTML = b"""<html><body>
+<div class="result"><h2><a class="result__a"
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FVangelis&rut=x">Vangelis - Wikipedia</a></h2>
+<a class="result__snippet">Greek composer who scored Blade Runner</a></div></body></html>"""
+DDG_CAPTCHA = b"<html>Unfortunately, bots use DuckDuckGo too. Select all squares containing a duck</html>"
+
+
+def test_brave_used_first_when_key_set(monkeypatch):
+    monkeypatch.setattr(searcher, "BRAVE_API_KEY", "k")
+    fake = _router({"api.search.brave.com": (200, {"web": {"results": [
+        {"url": "https://a.com", "title": "A", "description": "snip"}]}})})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("blade runner composer")
+    assert results[0]["url"] == "https://a.com" and results[0]["content"] == "snip"
+    assert len(fake.calls) == 1            # no fallback, one query
+    assert diag["backend"] == "brave"
+
+
+def test_brave_skipped_without_key(monkeypatch):
+    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert all("brave" not in c for c in fake.calls)
+    assert results[0]["url"] == "https://en.wikipedia.org/wiki/Vangelis"
+    assert diag["backend"] == "ddg"
+
+
+def test_falls_back_when_brave_fails(monkeypatch):
+    monkeypatch.setattr(searcher, "BRAVE_API_KEY", "k")
+    fake = _router({"api.search.brave.com": (429, b"{}"),
+                    "html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert diag["backend"] == "ddg" and results
+    assert ["brave", "HTTP 429"] in diag["unresponsive_engines"]
+
+
+def test_ddg_captcha_is_reported_not_parsed(monkeypatch):
+    fake = _router({"html.duckduckgo.com": (202, DDG_CAPTCHA),
+                    "127.0.0.1": (200, {"results": [], "unresponsive_engines": [["brave", "x"]]})})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert results == []
+    assert ["ddg", "CAPTCHA"] in diag["unresponsive_engines"]
+
+
+def test_transport_errors_reported(monkeypatch):
+    def boom(url, headers=None, data=None):
+        raise OSError("connection refused")
+    monkeypatch.setattr(searcher, "_http_get", boom)
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert results == [] and any("connection refused" in e for e in diag["errors"])
+
+
+def test_one_query_per_backend_by_default(monkeypatch):
+    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    searcher.search_with_diagnostics("what is the composer of the blade runner soundtrack")
+    assert len(fake.calls) == 1
+
+
+def test_repeat_query_served_from_memory_cache(monkeypatch):
+    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    searcher.search_with_diagnostics("vangelis blade runner")
+    searcher.search_with_diagnostics("vangelis blade runner")
+    assert len(fake.calls) == 1
+
+
+def test_pacing_enforces_min_interval(monkeypatch):
+    slept = []
+    monkeypatch.setattr(searcher, "_MIN_INTERVAL", {"brave": 0, "ddg": 5.0, "searxng": 0})
+    monkeypatch.setattr(searcher.time, "sleep", lambda s: slept.append(s))
+    fake = _router({"html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    searcher.search_with_diagnostics("first distinct query here")
+    searcher.search_with_diagnostics("second distinct query here")
+    assert slept and 0 < slept[0] <= 5.0
+
+
+def test_search_wrapper_still_returns_list(monkeypatch):
+    monkeypatch.setattr(searcher, "_http_get", _router({"html.duckduckgo.com": (200, DDG_HTML)}))
+    assert searcher.search("vangelis blade runner")[0]["title"].startswith("Vangelis")
+
+
+# --- tavily backend + secrets file ---
+
+def test_tavily_used_first_when_key_set(monkeypatch):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
+    monkeypatch.setattr(searcher, "BRAVE_API_KEY", "bk")
+    fake = _router({"api.tavily.com": (200, {"results": [
+        {"url": "https://t.com", "title": "T", "content": "snip", "score": 0.9}]})})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("blade runner composer")
+    assert diag["backend"] == "tavily" and results[0]["url"] == "https://t.com"
+    body = json.loads(fake.last_data)
+    assert body["query"] and body.get("max_results") == 10
+    assert "tk" not in fake.calls[0]            # key never in the URL
+
+
+def test_tavily_failure_falls_through(monkeypatch):
+    monkeypatch.setattr(searcher, "TAVILY_API_KEY", "tk")
+    fake = _router({"api.tavily.com": (401, b"{}"), "html.duckduckgo.com": (200, DDG_HTML)})
+    monkeypatch.setattr(searcher, "_http_get", fake)
+    results, diag = searcher.search_with_diagnostics("vangelis blade runner")
+    assert ["tavily", "HTTP 401"] in diag["unresponsive_engines"] and diag["backend"] == "ddg"
+
+
+def test_load_secrets_sets_missing_env_only(tmp_path, monkeypatch):
+    f = tmp_path / "secrets.env"
+    f.write_text("# comment\nTAVILY_API_KEY=from-file\nBRAVE_API_KEY = 'quoted'\nOTHER=1\n\nbadline\n")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("BRAVE_API_KEY", "from-env")
+    searcher._load_secrets(f)
+    import os
+    assert os.environ["TAVILY_API_KEY"] == "from-file"
+    assert os.environ["BRAVE_API_KEY"] == "from-env"      # real env wins
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+
+def test_load_secrets_missing_file_is_fine(tmp_path):
+    searcher._load_secrets(tmp_path / "nope.env")

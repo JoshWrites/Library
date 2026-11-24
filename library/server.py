@@ -61,7 +61,7 @@ from .exporters import EXPORT_FORMATS, ExportError, export_to_disk
 from .embedder import EmbedderError, cosine_similarity, embed_batch, embed_one
 from .fetcher import FetchError, fetch_and_extract
 from .opencode_state import get_active_session_state
-from .searcher import search, rank_results
+from .searcher import search_with_diagnostics, rank_results
 from .summarizer import summarize
 
 
@@ -94,6 +94,17 @@ def _embed_chunks(contents: list[str]) -> list[list[float]]:
 
 def _error(msg: str) -> dict:
     return {"layer": "error", "error": msg, "can_escalate": False}
+
+
+def _search_failure_message(diag: dict) -> str:
+    """Explain an empty search: which backends failed and why."""
+    parts = [f"{e[0]} ({e[1]})" for e in diag.get("unresponsive_engines") or []]
+    parts += diag.get("errors") or []
+    if parts:
+        return ("Search returned no results; backends failed: " + "; ".join(parts)
+                + ". Retrying immediately will not help; use webfetch on a known "
+                "URL or try again later.")
+    return "Search returned no results for this query"
 
 
 # ── MCP tools ─────────────────────────────────────────────────────────────────
@@ -143,11 +154,16 @@ def research(
     _log("research_start", question=question, max_sources=max_sources,
          return_chunks=return_chunks, force_refresh=force_refresh)
 
-    all_results = search(question)
+    all_results, search_diag = search_with_diagnostics(question)
     if not all_results:
-        return _error("SearxNG returned no results for all query variations")
+        _log("search_empty", **search_diag)
+        return _error(_search_failure_message(search_diag))
 
     picked = rank_results(all_results, question, max_sources)
+    if not picked:
+        _log("search_irrelevant", pool=len(all_results), **search_diag)
+        return _error("Search returned results but none were relevant to the "
+                      "question; refine the query or use webfetch on a known URL")
     _log("picked", count=len(picked), urls=[p.get("url") for p in picked])
 
     all_chunks: list = []
