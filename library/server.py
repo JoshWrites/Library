@@ -64,6 +64,7 @@ from .embedder import EmbedderError, cosine_similarity, embed_batch, embed_one
 from .fetcher import FetchError, fetch_and_extract
 from .opencode_state import get_active_session_state
 from . import dossier as _dossier
+from . import nli as _nli
 from .budget import Budget
 from .searcher import search_with_diagnostics, rank_results
 from .summarizer import summarize
@@ -361,7 +362,10 @@ def research(
     if DOSSIER_ENABLED:
         pages = _dossier_pages(all_chunks, source_map, top_idx_all=scored,
                                entry_by_url=entry_by_url)
-        out = _dossier.build(question, pages) if pages else None
+        checker = (_nli.make_checker(entry_by_url, embed_one, cosine_similarity)
+                   if _nli.ENABLED else None)
+        out = (_dossier.build(question, pages, checker=checker, threshold=_nli.THRESHOLD)
+               if pages else None)
         _log("dossier", used=out is not None, elapsed_sec=round(time.time() - t0, 2),
              **({"kept": out["verification"]["facts_kept"] + out["verification"]["quotes_kept"],
                  "dropped": len(out["verification"]["dropped"])} if out else {}))

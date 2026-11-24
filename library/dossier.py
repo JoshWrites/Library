@@ -107,8 +107,14 @@ def _parse(raw: str) -> dict | None:
 
 
 def build(question: str, pages: list[dict], chat: Callable | None = None,
-          budget_tokens: int | None = None) -> dict | None:
-    """pages: [{url, title, text, hits}] in a stable order. See module docstring."""
+          budget_tokens: int | None = None, checker: Callable | None = None,
+          threshold: float = 0.97) -> dict | None:
+    """pages: [{url, title, text, hits}] in a stable order. See module docstring.
+
+    checker(facts) -> [p_supported, ...] | None is the model-based layer 2 run after
+    the exact-match checks; facts scoring below `threshold` are dropped. None (checker
+    unreachable) keeps the exact-match-verified facts and says so in the result.
+    """
     chat = chat or _chat
     msgs = [{"role": "system", "content": _SYSTEM},
             {"role": "user", "content": _prompt(question, pages, budget_tokens or DOSSIER_TOKENS)}]
@@ -137,6 +143,25 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
             facts.append({"text": text, "source": sid, "source_url": page["url"]})
         else:
             dropped.append({"text": text, "why": why})
+
+    model_check = "off"
+    if checker is not None and facts:
+        try:
+            scores = checker(facts)
+        except Exception:
+            scores = None
+        if scores is None:
+            model_check = "unavailable"
+        else:
+            model_check = "ok"
+            kept_facts = []
+            for f, sc in zip(facts, scores):
+                if sc >= threshold:
+                    f["support"] = round(sc, 3); kept_facts.append(f)
+                else:
+                    dropped.append({"text": f["text"],
+                                    "why": f"not supported by the source page (p={sc:.2f})"})
+            facts = kept_facts
 
     for q in raw_quotes:
         text, sid = str(q.get("text", "")).strip(), q.get("source")
@@ -168,6 +193,9 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
     if dropped:
         note = f"{len(dropped)} unverifiable statement(s) were removed."
         notes = f"{notes} {note}".strip()
+    if model_check == "unavailable":
+        notes = (f"{notes} Facts were checked against the pages by exact match only "
+                 "(model check unavailable).").strip()
 
     return {
         "layer": "summary", "query": question, "summary": summary,
@@ -175,6 +203,6 @@ def build(question: str, pages: list[dict], chat: Callable | None = None,
         "confidence": confidence, "notes": notes,
         "verification": {"facts_in": len(raw_facts), "facts_kept": len(facts),
                          "quotes_in": len(raw_quotes), "quotes_kept": len(quotes),
-                         "dropped": dropped},
+                         "model_check": model_check, "dropped": dropped},
         "can_escalate": True,
     }

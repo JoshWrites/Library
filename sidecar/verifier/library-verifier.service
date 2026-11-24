@@ -1,0 +1,22 @@
+[Unit]
+Description=Library verifier sidecar (MiniCheck fact-check classifier, CPU-only)
+After=network.target
+
+[Service]
+Type=simple
+Environment=HF_HOME=/var/lib/ai-models/hf
+Environment=HF_HUB_OFFLINE=1
+Environment=LIBRARY_VERIFIER_THREADS=6
+Environment=LIBRARY_VERIFIER_MODEL=%h/Documents/services/library-verifier/model
+Environment=TOKENIZERS_PARALLELISM=false
+ExecStart=%h/Documents/services/library-verifier/venv/bin/python %h/Documents/Repos/2gpu-local-ai-workstation/Library/sidecar/verifier/server.py
+Restart=on-failure
+RestartSec=5
+# Be a good neighbour on a shared desktop: low priority, bounded memory
+Nice=10
+MemoryMax=4G
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
